@@ -131,11 +131,12 @@ public class EorOnboardingHappyFlow extends BaseTest {
         edit.useImapMailbox();
         edit.setVerifySeconds(60);
         edit.setRefreshEvery(10); // an old value after Submit: the page is reloaded after 10 seconds, again every 10 seconds, 6 times in 60 seconds, then the case fails
+        edit.setProfileEditWait(5); // the edit rule of the profile: every block of a tab is submitted, the page gets 5 seconds to show the new values, then ONE hard refresh, then the tab is judged and the next tab follows
         edit.setFieldAwareEdits(true);
         TestReporter rep = TestReporter.start(id, G_EDIT, title,
                 "Positive test: the administrator opens the profile of " + e.fullName() + " (" + e.experience + ", " + e.gender + ") in the window of the journey, checks every tab, edits every value, then checks the list, the contract and the employee's own account",
                 "The employee " + (index + 1) + " of the upload: " + e.experience + ", " + e.gender + ", " + e.email,
-                "Every changed value is shown in the profile within 60 seconds, in the list, in the contract and in the employee's own account", d, holder(e.fullName()),
+                "Every changed value is shown in the profile within 5 seconds or after one hard refresh, in the list, in the contract and in the employee's own account", d, holder(e.fullName()),
                 () -> "EOR happy flow | edit flow | " + e.experience + " + " + e.gender + " | " + e.fullName() + " | " + SecretMasker.maskEmail(e.email) + " | environment " + ConfigManager.env());
         edit.setReporter(rep);
         // when a window stops answering in the middle of a step it is replaced by a new one: the administrator signs in again, the page of that step is opened again and the step is run again
@@ -165,8 +166,10 @@ public class EorOnboardingHappyFlow extends BaseTest {
         for (int t = 0; t < tabs.length; t++) {
             String tab = tabs[t];
             g.checks(adminProfile, n + "_edit_" + (t + 1), "Edit every value of \"" + tab + "\" (a name for a name, a number for a number) and submit each block",
-                    "Every block is saved and the tab shows the new values (the page is reloaded every 10 seconds, 6 times at most, when the old values stay)", c -> edit.editTab(e, tab, c));
+                    "Every block of the tab is saved; the tab shows the new values within 5 seconds, or after one hard refresh (if not, the tab fails and the next tab follows)", c -> edit.editTab(e, tab, c));
         }
+        g.checks(adminProfile, n + "_edit_5", "Employment Documents: the Letter of Intent and the Offer Letter", "Both documents are listed as Accepted (within 5 seconds, or after one hard refresh)",
+                c -> edit.verifyEmploymentDocuments(e, c));
 
         g.checks(adminMenu, n + "_list", "Employees > EOR: search the employee and compare the row of the list", "The row shows the changed name and designation, the code, client, project, manager and the status Active",
                 c -> edit.verifyEmployeeListing(e, c));

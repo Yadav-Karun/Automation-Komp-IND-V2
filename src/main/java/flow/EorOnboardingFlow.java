@@ -651,6 +651,7 @@ public class EorOnboardingFlow {
         for (String[] p : profile.pairs()) {
             expectedRows.add(p.clone());
         }
+        pendingEdits.clear();
         int blocks = profile.editButtons();
         if (blocks == 0) {
             c.check(tab, "The tab has nothing that can be edited (no Edit button: it only lists documents)", true, "-", "no Edit button on this tab");
@@ -672,6 +673,9 @@ public class EorOnboardingFlow {
                     }
                 }
             });
+        }
+        if (deferredChecks()) {
+            c.guard(tab, "Check every changed value of the tab", () -> verifyPendingEdits(tab, c, expectedRows));
         }
         if (!expectedRows.isEmpty()) {
             List<List<String>> rows = new ArrayList<>();
@@ -776,32 +780,26 @@ public class EorOnboardingFlow {
             expected.put(f, shown);
             toRemember.add(new String[] {f.label, shown});
         }
+        // Married needs the spouse's name (user, 2026-11-30). The box only appears AFTER "Married" is chosen, so it is not among the fields read when the block was opened.
+        if ("Married".equals(targetMarital) && fields.stream().noneMatch(f -> f.label.toLowerCase(Locale.ROOT).contains("spouse"))) {
+            fillSpouseName(e, where, blockHeading, expected, toRemember);
+        }
         String message = profile.submit();
         for (String[] kept : toRemember) {
             remember(e, tab, block, kept[0], kept[1]); // only a block that the application saved changes what the later steps compare with
         }
-        List<String[]> after;
+        if (deferredChecks()) {
+            // the blocks of a tab are only submitted here; the whole tab is checked ONCE after the last block (one wait of 60 seconds for the tab, never one per block)
+            pendingEdits.add(new PendingEdit(where, expected, message));
+            return;
+        }
+        List<String[]> after = settled(expected);
         boolean reloaded = false;
-        if (refreshEvery > 0) {
-            // the page is reloaded every refreshEvery seconds while an old value is still shown, at most verifySeconds / refreshEvery times; then what it shows is judged
-            after = settledByRefresh(expected, tab);
-            if (refreshesUsed > 0 && allShown(after, expected)) {
-                // the first look after "Submit" showed old values: that is a problem of the application (soft check: the case goes on)
-                c.check(where, "The page shows the new values right after \"Submit\"", false, "the new values are shown without reloading the page",
-                        "the old values were shown at first; the new ones appeared after " + refreshesUsed + " refresh(es)");
-            }
-            if (!allShown(after, expected)) {
-                c.check(where, "The page shows the new values after \"Submit\" (reloaded " + refreshesUsed + " times)", false, "the new values are shown within " + verifySeconds + " seconds",
-                        "the old values were still shown after " + refreshesUsed + " refreshes");
-            }
-        } else {
-            after = settled(expected);
-            if (!allShown(after, expected)) {
-                // the page still shows an old value after the change was submitted: it is loaded again and read once more (what a user would do)
-                profile.reload(tab);
-                after = profile.pairs();
-                reloaded = true;
-            }
+        if (!allShown(after, expected)) {
+            // the page still shows an old value after the change was submitted: it is loaded again and read once more (what a user would do)
+            profile.reload(tab);
+            after = profile.pairs();
+            reloaded = true;
         }
         for (java.util.Map.Entry<EorProfilePage.Field, String> en : expected.entrySet()) {
             EorProfilePage.Field f = en.getKey();
@@ -820,6 +818,154 @@ public class EorOnboardingFlow {
         }
         c.check(where, "The application confirms the change", !message.toLowerCase(Locale.ROOT).contains("fail") && !message.toLowerCase(Locale.ROOT).contains("error"),
                 "a confirmation without an error", message.isEmpty() ? "(no message)" : "\"" + message + "\"");
+    }
+
+    /** The spouse's name box that appeared after the status was set to Married: filled, and checked on the page like every other changed value. */
+    private void fillSpouseName(EorEmployee e, String where, String blockHeading, java.util.Map<EorProfilePage.Field, String> expected, List<String[]> toRemember) {
+        EorProfilePage.Field spouse = null;
+        long end = System.currentTimeMillis() + 5000;
+        while (spouse == null) {
+            spouse = profile.fields().stream().filter(f -> f.label.toLowerCase(Locale.ROOT).contains("spouse")).findFirst().orElse(null);
+            if (spouse == null) {
+                if (System.currentTimeMillis() > end) {
+                    utils.Log.warn("\"Married\" was chosen in " + where + " but no box for the spouse's name appeared.");
+                    return; // the block is submitted as it is and the application's answer is judged
+                }
+                try {
+                    Thread.sleep(500); // documented: the box is drawn a moment after the status is chosen
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
+        spouse.heading = blockHeading;
+        String shown;
+        try {
+            profile.setText(spouse.label, utils.HappyFlowData.different("spouse name", spouse.value, "Female".equalsIgnoreCase(e.gender)));
+            shown = profile.currentValue(spouse.label);
+        } catch (org.openqa.selenium.WebDriverException broken) {
+            utils.Log.warn("The spouse's name of " + where + " could not be filled: " + String.valueOf(broken.getMessage()).split("\\R")[0]);
+            throw new AssertionError("The field \"" + spouse.label + "\" could not be filled: the box did not take the value.");
+        }
+        expected.put(spouse, shown);
+        toRemember.add(new String[] {spouse.label, shown});
+    }
+
+    /** A block that was submitted and waits for the check of its tab: where it is, the value every field must show, and the answer of the application. */
+    private static final class PendingEdit {
+        final String where;
+        final java.util.LinkedHashMap<EorProfilePage.Field, String> expected;
+        final String message;
+
+        PendingEdit(String where, java.util.LinkedHashMap<EorProfilePage.Field, String> expected, String message) {
+            this.where = where;
+            this.expected = expected;
+            this.message = message;
+        }
+    }
+
+    private final List<PendingEdit> pendingEdits = new ArrayList<>();
+
+    /**
+     * The check of one tab after all its blocks were submitted (user, 2026-11-26: "do not sit on the first tab, mark it as failed and move on to the next tab"): the tab is read once, then
+     * reloaded every {@code refreshEvery} seconds up to {@code verifySeconds} seconds while an old value is shown; then every value is judged. The table of the report has, per value: the block, the
+     * field with what it was, what it must show now, and what the page shows with the words "not changed" / "changed, as expected" / "changed, but not as expected".
+     */
+    private void verifyPendingEdits(String tab, ValueChecks c, List<String[]> expectedRows) {
+        if (pendingEdits.isEmpty()) {
+            return;
+        }
+        List<PendingEdit> blocks = new ArrayList<>(pendingEdits);
+        pendingEdits.clear();
+        java.util.LinkedHashMap<EorProfilePage.Field, String> all = new java.util.LinkedHashMap<>();
+        for (PendingEdit p : blocks) {
+            all.putAll(p.expected);
+        }
+        List<String[]> after = settledByRefresh(all, tab);
+        boolean everythingShown = allShown(after, all);
+        if (editWaitSeconds > 0) {
+            if (refreshesUsed > 0 && everythingShown) {
+                c.check(tab, "The page shows the new values (after " + editWaitSeconds + " seconds it still showed the old ones; one hard refresh showed the new ones)", true,
+                        "the new values are shown within " + editWaitSeconds + " seconds or after one hard refresh", "shown after the hard refresh");
+            }
+            if (!everythingShown) {
+                int stillOld = 0;
+                for (java.util.Map.Entry<EorProfilePage.Field, String> en : all.entrySet()) {
+                    if (!sameText(en.getKey().label, en.getValue(), shownValue(after, en.getKey()))) {
+                        stillOld++;
+                    }
+                }
+                c.check(tab, "The page shows the new values (waited " + editWaitSeconds + " seconds, then one hard refresh)", false, "every new value is shown within " + editWaitSeconds
+                        + " seconds or after one hard refresh", stillOld + " of " + all.size() + " values were not as expected; the test goes on with the next tab");
+            }
+        } else if (refreshesUsed > 0 && everythingShown) {
+            c.check(tab, "The page shows the new values right after \"Submit\"", false, "the new values are shown without reloading the page",
+                    "the old values were shown at first; the new ones appeared after " + refreshesUsed + " refresh(es)");
+        }
+        if (editWaitSeconds == 0 && !everythingShown) {
+            int stillOld = 0;
+            for (java.util.Map.Entry<EorProfilePage.Field, String> en : all.entrySet()) {
+                if (!sameText(en.getKey().label, en.getValue(), shownValue(after, en.getKey()))) {
+                    stillOld++;
+                }
+            }
+            c.check(tab, "The page shows the new values after \"Submit\" (reloaded " + refreshesUsed + " times)", false, "every new value is shown within " + verifySeconds + " seconds",
+                    stillOld + " of " + all.size() + " values were not as expected after " + refreshesUsed + " refreshes; the test goes on with the next tab");
+        }
+        for (PendingEdit p : blocks) {
+            for (java.util.Map.Entry<EorProfilePage.Field, String> en : p.expected.entrySet()) {
+                EorProfilePage.Field f = en.getKey();
+                String got = shownValue(after, f);
+                boolean correct = sameText(f.label, en.getValue(), got);
+                boolean unchanged = got != null && (sameText(f.label, f.value, got) || sameText(f.label, isoToDayFirst(f.value), got));
+                String status = got == null ? "(not found on the page)" : unchanged && !correct ? got + "  [NOT CHANGED]" : correct ? got + "  [changed, as expected]" : got + "  [changed, but not as expected]";
+                c.check(p.where, f.label + " (before: \"" + (f.value.isBlank() ? "empty" : f.value) + "\")", correct, en.getValue(), status);
+                int row = rowOf(expectedRows, f.heading, f.label); // what the tab must show from now on
+                if (row >= 0) {
+                    expectedRows.get(row)[2] = en.getValue();
+                }
+            }
+            c.check(p.where, "The application confirms the change", !p.message.toLowerCase(Locale.ROOT).contains("fail") && !p.message.toLowerCase(Locale.ROOT).contains("error"),
+                    "a confirmation without an error", p.message.isEmpty() ? "(no message)" : "\"" + p.message + "\"");
+        }
+    }
+
+    /**
+     * Employment Documents (no Edit button): the Letter of Intent and the Offer Letter must both be listed as "Accepted". The tab gets a few seconds, then ONE hard refresh
+     * (the same rule as the edited tabs); the picture shows the tab as it is judged.
+     */
+    public void verifyEmploymentDocuments(EorEmployee e, ValueChecks c) throws Exception {
+        String tab = "Employment Documents";
+        profile.selectTab(tab);
+        long end = System.currentTimeMillis() + Math.max(editWaitSeconds, 5) * 1000L;
+        while (countAccepted(profile.bodyTextNow()) < 2 && System.currentTimeMillis() < end) {
+            Thread.sleep(1000);
+        }
+        if (countAccepted(profile.bodyTextNow()) < 2) {
+            profile.hardReload(tab);
+            if (countAccepted(profile.bodyTextNow()) >= 2) {
+                c.check(tab, "The tab shows both documents as Accepted (after the wait it still showed the old state; one hard refresh showed it)", true, "both documents Accepted",
+                        "shown after the hard refresh");
+            }
+        }
+        EorProfileChecks.employmentDocuments(profile.bodyTextNow(), c);
+        if (rep != null) {
+            rep.evidence("Tab " + tab, "The tab \"" + tab + "\": Letter of Intent and Offer Letter");
+        }
+    }
+
+    private static int countAccepted(String text) {
+        String t = text == null ? "" : text.toLowerCase(Locale.ROOT);
+        int n = 0;
+        for (int i = t.indexOf("accepted"); i >= 0; i = t.indexOf("accepted", i + 8)) {
+            n++;
+        }
+        return n;
+    }
+
+    /** 1990-03-31 -> 31-03-1990 (the profile shows dates day first); any other text is returned as it is. */
+    private static String isoToDayFirst(String s) {
+        return s != null && s.matches("\\d{4}-\\d{2}-\\d{2}") ? s.substring(8) + "-" + s.substring(5, 7) + "-" + s.substring(0, 4) : s;
     }
 
     /** A new value for a text box: of its own kind (a name for a name) when the flow was asked for that, else the old value counted up / with a suffix. */
@@ -841,9 +987,42 @@ public class EorOnboardingFlow {
         this.refreshEvery = seconds;
     }
 
+    /**
+     * The edit rule of the profile (user, 2026-11-26): after a tab was edited the page gets this many seconds to show the new values by itself; if it does not, the page is refreshed
+     * HARD (cache emptied) ONCE and judged. 0 = off (the rules of setRefreshEvery / setVerifySeconds apply).
+     */
+    private int editWaitSeconds;
+
+    public void setProfileEditWait(int seconds) {
+        this.editWaitSeconds = seconds;
+    }
+
+    private boolean deferredChecks() {
+        return refreshEvery > 0 || editWaitSeconds > 0;
+    }
+
     /** Waits for the new values; every {@code refreshEvery} seconds without them the page is loaded again (6 times in 60 seconds). */
     private List<String[]> settledByRefresh(java.util.Map<EorProfilePage.Field, String> expected, String tab) {
         refreshesUsed = 0;
+        if (editWaitSeconds > 0) {
+            List<String[]> now = profile.pairs();
+            long end = System.currentTimeMillis() + editWaitSeconds * 1000L;
+            while (!allShown(now, expected) && System.currentTimeMillis() < end) {
+                try {
+                    Thread.sleep(1000);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                }
+                profile.unmaskAgainIfNeeded();
+                now = profile.pairs();
+            }
+            if (!allShown(now, expected)) {
+                profile.hardReload(tab); // once
+                refreshesUsed = 1;
+                now = profile.pairs();
+            }
+            return now;
+        }
         long start = System.currentTimeMillis();
         List<String[]> pairs = profile.pairs();
         for (int step = 1; !allShown(pairs, expected) && step <= Math.max(1, verifySeconds / refreshEvery); step++) {
@@ -997,12 +1176,17 @@ public class EorOnboardingFlow {
         return lines;
     }
 
+    private static boolean bothDocumentsListed(String text) {
+        String t = text.toLowerCase(Locale.ROOT);
+        return t.contains("loi.pdf") && t.contains("offer_letter.pdf");
+    }
+
     /** The tab that is open, compared value by value with what it must show after the changes (the first look with every change put in); without a record of changes: with what was entered. */
     private void compareExpected(EorEmployee e, String tab, ValueChecks c, boolean employeeView) {
         List<List<String>> expected = e.expectedTabs.get(tab);
         if (employeeView && tab.equals("Employment Documents")) {
-            long end = System.currentTimeMillis() + 10000; // the list of documents is filled a moment after the tab opens
-            while (!profile.bodyTextNow().toLowerCase(Locale.ROOT).contains("offer_letter.pdf") && System.currentTimeMillis() < end) {
+            long end = System.currentTimeMillis() + 10000; // the list of documents is filled a moment after the tab opens: BOTH files are waited for before the tab is judged (user, 2026-11-30)
+            while (!bothDocumentsListed(profile.bodyTextNow()) && System.currentTimeMillis() < end) {
                 try {
                     Thread.sleep(1000); // documented: the documents are loaded after the tab is shown
                 } catch (InterruptedException ex) {

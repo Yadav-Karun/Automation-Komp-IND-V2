@@ -93,6 +93,26 @@ public class EorProfilePage extends BasePage {
         unmaskAgainIfNeeded();
     }
 
+    /** A hard refresh (Ctrl+Shift+R): the browser cache is emptied and the page is loaded again from the server, then unmasked and the tab opened. */
+    public void hardReload(String tab) {
+        try {
+            if (driver instanceof org.openqa.selenium.chromium.HasCdp cdp) {
+                cdp.executeCdpCommand("Network.clearBrowserCache", new java.util.HashMap<>());
+                java.util.Map<String, Object> args = new java.util.HashMap<>();
+                args.put("ignoreCache", true);
+                cdp.executeCdpCommand("Page.reload", args);
+            } else {
+                ((org.openqa.selenium.JavascriptExecutor) driver).executeScript("location.reload(true)");
+            }
+        } catch (RuntimeException notPossible) {
+            driver.navigate().refresh();
+        }
+        visible(back);
+        unmaskAll();
+        selectTab(tab);
+        unmaskAgainIfNeeded();
+    }
+
     /** The button "Mask all": every value is hidden again. */
     public void maskAll() {
         if (isDisplayedNow(mask)) {

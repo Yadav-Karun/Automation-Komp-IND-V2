@@ -36,11 +36,15 @@ public class EorContractsPage extends BasePage {
     }
 
     public void open() {
-        if (!isDisplayed(link, 1)) {
-            click(menu);
+        // the list is already open (also right after a refresh (F5): the sidebar is closed for a moment and opens by itself): the sidebar is not touched, a click on the menu of an open group would close it
+        boolean onList = driver.getCurrentUrl().replaceAll("[?#].*$", "").replaceAll("/+$", "").endsWith("/contracts/eor") && isDisplayed(search, 20);
+        if (!onList) {
+            if (!isDisplayed(link, 3)) {
+                click(menu);
+            }
+            click(link);
+            visible(search);
         }
-        click(link);
-        visible(search);
         waitFor(timeout).until(d -> !TableReader.rows(d).isEmpty() || !TableReader.showing(d).isEmpty() || bodyText().toLowerCase(Locale.ROOT).contains("no contracts"));
     }
 

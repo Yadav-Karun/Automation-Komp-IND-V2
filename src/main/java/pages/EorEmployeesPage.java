@@ -41,11 +41,16 @@ public class EorEmployeesPage extends BasePage {
 
     /** Sidebar Employees > EOR: the list "Employees" is shown with its rows. */
     public void open() {
-        if (!isDisplayed(eorLink, 1)) {
-            click(employeesMenu);
+        // the list is already open (heading and search box on the page, not an employee's profile): the sidebar is not touched (clicking the menu of an open group would close it)
+        // (after a refresh (F5) of the list the sidebar is closed for a moment and opens by itself: the address says "this is the list", so the page is given time to draw it)
+        boolean onList = driver.getCurrentUrl().replaceAll("[?#].*$", "").replaceAll("/+$", "").endsWith("/employees") && isDisplayed(heading, 20) && isDisplayed(search, 5);
+        if (!onList) {
+            if (!isDisplayed(eorLink, 3)) {
+                click(employeesMenu);
+            }
+            click(eorLink);
+            visible(heading);
         }
-        click(eorLink);
-        visible(heading);
         waitFor(timeout).until(d -> !TableReader.rows(d).isEmpty() || !TableReader.showing(d).isEmpty());
     }
 
